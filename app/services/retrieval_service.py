@@ -1,4 +1,5 @@
 import re
+import time
 from collections import defaultdict
 from rank_bm25 import BM25Okapi
 
@@ -45,8 +46,10 @@ class RetrievalService:
         """Tokenize text into lowercase alphanumeric tokens."""
         return re.findall(r"\w+", text.lower())
 
-    def _bm25_search(self, question: str, k: int = 10):
-        all_data = self.vector_store.collection.get()
+    def _bm25_search(self, question: str, k: int = 10, where: dict | None = None):
+        # Week 12: `where` (Chroma metadata filter) restricts the BM25 corpus the
+        # same way it restricts the vector query. None = unchanged behaviour.
+        all_data = self.vector_store.collection.get(where=where) if where else self.vector_store.collection.get()
         documents = all_data.get("documents", [])
         ids = all_data.get("ids", [])
         metadatas = all_data.get("metadatas", [])
@@ -113,18 +116,35 @@ class RetrievalService:
 
         return fused_results
 
-    def retrieve(self, question: str, return_pre_rerank: bool = False):
-        total_docs = self.vector_store.collection.count()
+    def retrieve(self, question: str, return_pre_rerank: bool = False, timings: dict | None = None,
+                 where: dict | None = None):
+        # Week 11: `timings`, when a dict is passed, is filled with the
+        # per-sub-stage milliseconds (embed / vector / bm25 / fuse / rerank)
+        # so the retrieval span can say where its latency went. Pure
+        # instrumentation — results are identical with or without it.
+        t0 = time.monotonic()
+
+        def _mark(name):
+            nonlocal t0
+            if timings is not None:
+                now = time.monotonic()
+                timings[name] = round((now - t0) * 1000, 1)
+                t0 = now
+
+        total_docs = (len(self.vector_store.collection.get(where=where)["ids"]) if where
+                      else self.vector_store.collection.count())
         if total_docs == 0:
             return ([], []) if return_pre_rerank else []
 
         candidate_k = min(settings.TOP_K * 4, total_docs)
 
         query_embedding = self.embedding_service.generate_query_embedding(question)
+        _mark("embed_ms")
 
         vector_results = self.vector_store.collection.query(
             query_embeddings=[query_embedding],
-            n_results=candidate_k
+            n_results=candidate_k,
+            **({"where": where} if where else {}),
         )
 
         all_docs = vector_results.get("documents", [[]])[0] if vector_results.get("documents") else []
@@ -141,17 +161,21 @@ class RetrievalService:
                 "score": float(all_distances[i]) if i < len(all_distances) else 0.0
             })
 
-        bm25_results = self._bm25_search(question, k=candidate_k)
+        _mark("vector_ms")
+        bm25_results = self._bm25_search(question, k=candidate_k, where=where)
+        _mark("bm25_ms")
 
         fused_results = self._rrf_fusion(vector_formatted, bm25_results, k=60)
 
         # Snapshot pre-rerank state before `_rerank` mutates scores and reorders in place.
         pre_rerank_results = [dict(r) for r in fused_results]
+        _mark("fuse_ms")
 
         if fused_results:
             fused_results = self._rerank(fused_results, question, use_cross_encoder=True)
 
         final_results = fused_results[:settings.TOP_K]
+        _mark("rerank_ms")
 
         if return_pre_rerank:
             return final_results, pre_rerank_results
